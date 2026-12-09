@@ -40,9 +40,20 @@ def sensors(sim, world, start, lidar_port=''):
         launch_arguments={'params_file': params}.items())])]
 
 
-def odometry():
+def odometry(ekf=False):
+    """Laser odometry. With ekf=True the EKF owns odom -> base_link, so no TF from here."""
+    params = [os.path.join(CFG, 'localizer.yaml')]
+    if ekf:
+        params.append({'publish_tf': False})
     return Node(package='rover_nav', executable='laser_odometry', name='laser_odometry',
-                output='screen', parameters=[os.path.join(CFG, 'localizer.yaml')])
+                output='screen', parameters=params)
+
+
+def ekf():
+    """robot_localization EKF (/odom + /imu yaw rate) and the base_link -> imu_link TF."""
+    # Scoped: keeps its imu_*/base_frame args from leaking into later includes
+    return GroupAction(scoped=True, actions=[IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(os.path.join(SHARE, 'launch', 'ekf.launch.py')))])
 
 
 def slam(params_file, overrides, localization=False):

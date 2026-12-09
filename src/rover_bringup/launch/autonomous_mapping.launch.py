@@ -40,7 +40,8 @@ def setup(context):
         PythonLaunchDescriptionSource(_share('rover_nav', 'launch', 'mapping.launch.py')),
         launch_arguments={'explore': a['explore'], 'continue_map': a['continue_map'],
                           'maps_dir': a['maps_dir'], 'map_name': a['map_name'],
-                          'use_tof': a['tof'], 'lidar_port': a['lidar_port']}.items()))
+                          'use_tof': a['tof'], 'lidar_port': a['lidar_port'],
+                          'ekf': a['ekf']}.items()))
 
     if tof:
         actions.append(IncludeLaunchDescription(
@@ -67,5 +68,7 @@ def generate_launch_description():
         DeclareLaunchArgument('dashboard', default_value='true'),
         DeclareLaunchArgument('esp32_port', default_value='', description='override the ESP32 port'),
         DeclareLaunchArgument('lidar_port', default_value='', description='override the lidar port'),
+        DeclareLaunchArgument('ekf', default_value='false',
+                              description='fuse laser odometry + IMU yaw rate (robot_localization)'),
         OpaqueFunction(function=setup),
     ])

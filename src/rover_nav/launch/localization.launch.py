@@ -17,7 +17,8 @@ import common  # noqa: E402
 
 
 def setup(context):
-    a = {k: context.launch_configurations[k] for k in ('map', 'sim', 'world', 'maps_dir', 'start')}
+    a = {k: context.launch_configurations[k] for k in
+         ('map', 'sim', 'world', 'maps_dir', 'start', 'ekf')}
     if not a['map']:
         raise RuntimeError('map:=<name> is required (a map saved in maps_dir)')
     base = os.path.join(os.path.expanduser(a['maps_dir']), a['map'])
@@ -26,7 +27,10 @@ def setup(context):
                            'dashboard or: ros2 service call /slam_toolbox/serialize_map ...')
     start = [float(v) for v in a['start'].split(',')]
     actions = common.sensors(common.as_bool(a['sim']), a['world'], start)
-    actions.append(common.odometry())
+    use_ekf = common.as_bool(a['ekf'])
+    actions.append(common.odometry(ekf=use_ekf))
+    if use_ekf:
+        actions.append(common.ekf())
     actions.append(common.slam(os.path.join(common.CFG, 'slam_localization.yaml'),
                                {'mode': 'localization', 'map_file_name': base,
                                 'map_start_pose': [0.0, 0.0, 0.0]}, localization=True))
@@ -42,5 +46,7 @@ def generate_launch_description():
         DeclareLaunchArgument('world', default_value=''),
         DeclareLaunchArgument('start', default_value='1.0,1.0,0.3'),
         DeclareLaunchArgument('maps_dir', default_value='~/maps'),
+        DeclareLaunchArgument('ekf', default_value='false',
+                              description='fuse /odom + /imu yaw rate with robot_localization'),
         OpaqueFunction(function=setup),
     ])

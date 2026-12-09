@@ -187,6 +187,9 @@ class LaserOdometry(Node):
         dt = max(dt, 1e-3)
         o.twist.twist.linear.x, o.twist.twist.linear.y = vel[0] / dt, vel[1] / dt
         o.twist.twist.angular.z = vel[2] / dt
+        o.twist.covariance[0] = 4e-4   # vx  (0.02 m/s)^2
+        o.twist.covariance[7] = 4e-4   # vy
+        o.twist.covariance[35] = 2.5e-3  # wz  (0.05 rad/s)^2
         self.pub.publish(o)
 
 
