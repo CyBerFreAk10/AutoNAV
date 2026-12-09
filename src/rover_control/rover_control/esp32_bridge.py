@@ -274,7 +274,7 @@ class Esp32Bridge(Node):
         y = yaw * d      # integrated yaw only; roll/pitch unknown
         m.orientation.z, m.orientation.w = math.sin(y / 2), math.cos(y / 2)
         m.orientation_covariance = [1e3, 0.0, 0.0, 0.0, 1e3, 0.0, 0.0, 0.0, 0.05]
-        m.angular_velocity_covariance[8] = 1e-4
+        m.angular_velocity_covariance[8] = 2.5e-4
         m.linear_acceleration_covariance[0] = m.linear_acceleration_covariance[4] = 0.05
         self.pub_imu.publish(m)
 
