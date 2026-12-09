@@ -15,6 +15,7 @@ API
   POST /api/nav/cancel
   POST /api/plan           {"map": name|null, "route"}   path around walls for each leg (preview)
   POST /api/maps/save      {"name"}       save the live /map with nav2 map_saver_cli
+  POST /api/maps/new                      discard the live SLAM map and start a new one
   GET  /api/live/image                    live SLAM /map as PNG (meta is in /api/state)
   POST /api/explorer/start {"name"}       start autonomous mapping (optional map name)
   POST /api/explorer/stop
@@ -39,6 +40,8 @@ from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import NavigateThroughPoses
 from nav2_msgs.srv import LoadMap
 from nav_msgs.msg import OccupancyGrid, Path
+from sensor_msgs.msg import LaserScan
+from slam_toolbox.srv import Reset as SlamReset
 import numpy as np
 from PIL import Image
 from rclpy.action import ActionClient
@@ -46,7 +49,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from std_msgs.msg import Bool, Float32, Int8MultiArray, Int16MultiArray, String
 from std_srvs.srv import Trigger
@@ -122,6 +125,8 @@ class Dashboard(Node):
         self.create_subscription(Path, 'explorer/boundary',
                                  lambda m: self._on_path('explorer_boundary', m), map_qos)
         self.create_subscription(String, 'route_follower/state', self._on_follower, 10)
+        self.scan_msg, self.scan_stamp = None, 0.0
+        self.create_subscription(LaserScan, 'scan', self._on_scan, qos_profile_sensor_data)
         self.create_subscription(Path, 'route_follower/path',
                                  lambda m: self._on_path('follower_path', m), map_qos)
         self.cli_follower_cancel = self.create_client(Trigger, 'route_follower/cancel')
@@ -129,6 +134,7 @@ class Dashboard(Node):
         self.cli_explore_stop = self.create_client(Trigger, 'explorer/stop')
         self.cli_localize = self.create_client(Trigger, 'localization/global_localize')
         self.cli_explorer_params = self.create_client(SetParameters, 'explorer/set_parameters')
+        self.cli_slam_reset = self.create_client(SlamReset, 'slam_toolbox/reset')
 
         self.pub_cmd = self.create_publisher(String, 'rover/cmd', 10)
         self.pub_init = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
@@ -211,6 +217,41 @@ class Dashboard(Node):
         if not fut.done():
             raise RuntimeError(f'{what} did not answer')
         return fut.result()
+
+    def _on_scan(self, msg):
+        self.scan_msg, self.scan_stamp = msg, time.time()
+
+    def scan_points(self, max_pts=500):
+        """Latest /scan as points in the map frame (or base_link if there is no map->laser TF
+        yet, e.g. lidar running without SLAM), for the live lidar overlay."""
+        m = self.scan_msg
+        if m is None or time.time() - self.scan_stamp > 2.0:
+            return None
+        r = np.asarray(m.ranges, dtype=np.float32)
+        a = m.angle_min + np.arange(len(r), dtype=np.float32) * m.angle_increment
+        ok = np.isfinite(r) & (r > max(m.range_min, 0.05)) & (r < min(m.range_max, 12.0))
+        r, a = r[ok], a[ok]
+        if len(r) > max_pts:
+            k = len(r) // max_pts + 1
+            r, a = r[::k], a[::k]
+        x, y = r * np.cos(a), r * np.sin(a)
+        frame = None
+        for target in (self.map_frame, self.base_frame):
+            try:
+                t = self.tf_buffer.lookup_transform(target, m.header.frame_id, Time())
+            except Exception:
+                continue
+            q = t.transform.rotation
+            yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+            c, s_ = math.cos(yaw), math.sin(yaw)
+            x, y = (c * x - s_ * y + t.transform.translation.x,
+                    s_ * x + c * y + t.transform.translation.y)
+            frame = 'map' if target == self.map_frame else 'base'
+            break
+        if frame is None:
+            frame = 'base'          # no TF at all: assume the lidar sits at the robot centre
+        return {'frame': frame, 'age': round(time.time() - self.scan_stamp, 2),
+                'pts': np.round(np.stack([x, y], axis=1).astype(np.float64), 3).tolist()}
 
     def _on_follower(self, msg):
         try:
@@ -312,6 +353,7 @@ class Dashboard(Node):
         s['tof']['age'] = round(now - s['tof']['stamp'], 2) if s['tof']['stamp'] else None
         s['bridge_running'] = self.count_subscribers('rover/cmd') > 0
         s['nav2_available'] = self.nav_client.server_is_ready()
+        s['scan'] = self.scan_points()
         return s
 
     def drive(self, c):
@@ -426,6 +468,21 @@ class Dashboard(Node):
             return name + ' (image only - slam_toolbox pose graph not saved, so it cannot be ' \
                           'used for localization)'
         return name
+
+    def new_live_map(self):
+        """Throw away slam_toolbox's current map + pose graph and start mapping from scratch
+        at the rover's current pose (no restart of the stack needed)."""
+        if self.exploring():
+            self.explorer_stop()      # don't keep driving on a map that is about to vanish
+        r = self._call(self.cli_slam_reset, SlamReset.Request(), 'slam_toolbox (mapping mode)')
+        if r.result != SlamReset.Response.RESULT_SUCCESS:
+            raise RuntimeError(f'slam_toolbox reset failed (result {r.result})')
+        with self.lock:
+            self.live_msg = None
+            self.s['live_map'] = None
+            self.s['explorer_path'], self.s['explorer_boundary'] = [], []
+        self._plan_cache = {}
+        return 'new map started - drive or press Start to build it'
 
     # ------------------------------------------------------------------ navigation
     def _pose_stamped(self, p):
@@ -596,6 +653,8 @@ def make_handler(node, web_dir):
                     return self._send(200, {'maps': node.list_maps(), 'dir': node.maps_dir})
                 if method == 'POST' and api == ['maps', 'save']:
                     return self._send(200, {'saved': node.save_live_map(self._body().get('name', ''))})
+                if method == 'POST' and api == ['maps', 'new']:
+                    return self._send(200, {'result': node.new_live_map()})
                 if method == 'POST' and api == ['live', 'go']:
                     b = self._body()
                     if not b.get('route'):

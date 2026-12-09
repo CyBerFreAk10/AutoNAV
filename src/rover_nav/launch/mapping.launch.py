@@ -20,11 +20,14 @@ import common  # noqa: E402
 def setup(context):
     a = {k: context.launch_configurations[k] for k in
          ('sim', 'world', 'explore', 'continue_map', 'maps_dir', 'map_name', 'start',
-          'use_tof', 'lidar_port')}
+          'use_tof', 'lidar_port', 'ekf')}
     maps_dir = os.path.expanduser(a['maps_dir'])
     start = [float(v) for v in a['start'].split(',')]
+    use_ekf = common.as_bool(a['ekf'])
     actions = common.sensors(common.as_bool(a['sim']), a['world'], start, a['lidar_port'])
-    actions.append(common.odometry())
+    actions.append(common.odometry(ekf=use_ekf))
+    if use_ekf:
+        actions.append(common.ekf())
     actions.append(common.slam(os.path.join(common.CFG, 'slam_mapping.yaml'), {'mode': 'mapping'}))
     actions.append(common.explorer(autostart=common.as_bool(a['explore']), maps_dir=maps_dir,
                                    map_name=a['map_name'], use_tof=common.as_bool(a['use_tof'])))
@@ -53,5 +56,7 @@ def generate_launch_description():
                               description='explorer reacts to ToF cliff/obstacle flags'),
         DeclareLaunchArgument('lidar_port', default_value='',
                               description="override the lidar port ('' = /dev/rover_lidar if set up)"),
+        DeclareLaunchArgument('ekf', default_value='false',
+                              description='fuse /odom + /imu yaw rate with robot_localization'),
         OpaqueFunction(function=setup),
     ])
