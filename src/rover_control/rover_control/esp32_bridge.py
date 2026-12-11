@@ -14,6 +14,9 @@ Publishes
   rover/esp32_rx    std_msgs/String  '#' status lines the ESP32 prints (for debugging)
   imu               sensor_msgs/Imu  parsed from the firmware's CSV stream
                     (t_ms,ax_mg,ay_mg,az_mg,gx_dps,gy_dps,gz_dps,temp_C,yaw_deg)
+                    With imu_auto_level the board may be mounted at any tilt: gravity is measured
+                    while the rover stands still at startup and the gyro + accel are rotated so z
+                    points up. Nothing is published on imu until that is done (about 1 s at rest).
 Safety
   - sends 'x' if no command arrives for watchdog_s (e.g. laptop Wi-Fi drops)
   - sends 'x' on shutdown
@@ -33,6 +36,22 @@ VALID = {'w', 's', 'a', 'd', 'x'}
 NAMES = {'w': 'FORWARD', 's': 'BACK', 'a': 'LEFT', 'd': 'RIGHT', 'x': 'STOP'}
 
 
+def level_rotation(up):
+    """3x3 rotation (row tuples) that takes the vector `up` (gravity reaction, IMU frame) to +z."""
+    n = math.sqrt(sum(v * v for v in up))
+    x, y, z = (v / n for v in up)
+    if z < -0.999999:                       # exactly upside down: half turn about x
+        return ((1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, -1.0))
+    k = 1.0 / (1.0 + z)                     # shortest rotation, so heading is left alone
+    return ((1.0 - k * x * x, -k * x * y, -x),
+            (-k * x * y, 1.0 - k * y * y, -y),
+            (x, y, z))
+
+
+def rotate(R, v):
+    return tuple(sum(r * c for r, c in zip(row, v)) for row in R)
+
+
 class Esp32Bridge(Node):
     def __init__(self):
         super().__init__('esp32_bridge')
@@ -49,6 +68,9 @@ class Esp32Bridge(Node):
         self.tof_timeout_s = p('tof_timeout_s', 1.0)   # no ToF data this long = unsafe
         self.deadband = p('cmd_vel_deadband', 0.05)
         self.imu_frame = p('imu_frame', 'imu_link')
+        self.imu_auto_level = p('imu_auto_level', True)
+        self.imu_R = None         # IMU board -> level rotation, measured at rest
+        self.level_buf = []
         self.drive_pwm = int(p('drive_pwm', 0))   # 0 = keep the firmware default (200)
         self.fw_watchdog_ms = int(p('esp32_watchdog_ms', 1000))   # ESP32 stops by itself; 0 = off
         self.heartbeat_s = p('heartbeat_s', 0.3)
@@ -259,6 +281,39 @@ class Esp32Bridge(Node):
             self.sent = None          # resend the current command and the setup
             self._send_setup()
 
+    def _level_imu(self, acc, gyro, samples=100):
+        """Collect gravity while standing still. True once the mounting tilt is known.
+
+        Stillness is judged on the whole window, never on one sample: at rest this gyro's noise
+        alone averages 0.05 rad/s, so a per-sample limit near that never sees 1 s of "still".
+        """
+        if self.sent not in (None, 'x'):
+            self.level_buf.clear()
+            return False
+        self.level_buf.append((*acc, *gyro))
+        if len(self.level_buf) < samples:
+            return False
+        cols = list(zip(*self.level_buf))
+        mean = [sum(c) / len(c) for c in cols]
+        sd = [math.sqrt(sum((v - m) ** 2 for v in c) / len(c)) for c, m in zip(cols, mean)]
+        self.level_buf.clear()
+        up, g = mean[:3], math.hypot(*mean[:3])
+        problem = None
+        if math.hypot(*mean[3:]) > 0.1 or max(sd[3:]) > 0.15 or max(sd[:3]) > 0.6:
+            problem = 'the rover is moving or shaking'
+        elif abs(g - 9.81) > 0.7:
+            problem = f'the accelerometer reads {g:.1f} m/s2 instead of 9.8'
+        if problem:
+            self.get_logger().warn(
+                f'IMU not in use yet, its mounting tilt is unknown: {problem} (turning '
+                f'{math.hypot(*mean[3:]):.2f} rad/s, shake {max(sd[:3]):.2f} m/s2). '
+                'Leave the rover still for 1 s', throttle_duration_sec=5.0)
+            return False
+        self.imu_R = level_rotation(up)
+        tilt = math.degrees(math.acos(max(-1.0, min(1.0, up[2] / g))))
+        self.get_logger().info(f'IMU board is tilted {tilt:.1f} deg from level - compensating')
+        return True
+
     def _publish_imu(self, text):
         try:
             _, ax, ay, az, gx, gy, gz, _, yaw = (float(v) for v in text.split(','))
@@ -268,9 +323,14 @@ class Esp32Bridge(Node):
         m.header.stamp = self.get_clock().now().to_msg()
         m.header.frame_id = self.imu_frame
         g = 9.80665e-3   # mg -> m/s^2
-        m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z = ax * g, ay * g, az * g
         d = math.pi / 180.0
-        m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z = gx * d, gy * d, gz * d
+        acc, gyro = (ax * g, ay * g, az * g), (gx * d, gy * d, gz * d)
+        if self.imu_auto_level:
+            if self.imu_R is None and not self._level_imu(acc, gyro):
+                return
+            acc, gyro = rotate(self.imu_R, acc), rotate(self.imu_R, gyro)
+        m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z = acc
+        m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z = gyro
         y = yaw * d      # integrated yaw only; roll/pitch unknown
         m.orientation.z, m.orientation.w = math.sin(y / 2), math.cos(y / 2)
         m.orientation_covariance = [1e3, 0.0, 0.0, 0.0, 1e3, 0.0, 0.0, 0.0, 0.05]
