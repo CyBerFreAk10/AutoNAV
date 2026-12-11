@@ -13,10 +13,13 @@ Publishes
   rover/sent        std_msgs/String  every command actually written to the ESP32
   rover/esp32_rx    std_msgs/String  '#' status lines the ESP32 prints (for debugging)
   imu               sensor_msgs/Imu  parsed from the firmware's CSV stream
-                    (t_ms,ax_mg,ay_mg,az_mg,gx_dps,gy_dps,gz_dps,temp_C,yaw_deg)
+                    (t_ms,ax_mg,ay_mg,az_mg,gx_dps,gy_dps,gz_dps,temp_C,yaw_deg[,read_errors])
                     With imu_auto_level the board may be mounted at any tilt: gravity is measured
                     while the rover stands still at startup and the gyro + accel are rotated so z
                     points up. Nothing is published on imu until that is done (about 1 s at rest).
+  imu/read_errors   diagnostic_msgs/DiagnosticStatus, once a second: failed IMU reads counted by the
+                    firmware and all-zero samples dropped here (firmware without the 10th CSV field
+                    sends a failed read as zeros). Level WARN above 1 % of samples over 10 s.
 Safety
   - sends 'x' if no command arrives for watchdog_s (e.g. laptop Wi-Fi drops)
   - sends 'x' on shutdown
@@ -24,9 +27,11 @@ Safety
 import math
 import os
 import time
+from collections import deque
 
 import rclpy
 import serial
+from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from sensor_msgs.msg import Imu
@@ -52,6 +57,35 @@ def rotate(R, v):
     return tuple(sum(r * c for r, c in zip(row, v)) for row in R)
 
 
+class ImuErrorStats:
+    """Failed IMU reads: running totals, and the rate over the last `window` one-second steps."""
+
+    def __init__(self, window=10):
+        self.good = 0             # usable samples
+        self.zeros = 0            # all-zero samples dropped here (old firmware)
+        self.fw_count = None      # the firmware's own running count, None = not reported
+        self.fw_t = 0.0           # ESP32 clock (ms) at that count
+        self.fw_seen = 0          # firmware errors since this node started
+        self.history = deque([(0, 0)], maxlen=window + 1)
+
+    def firmware(self, t_ms, count):
+        if self.fw_count is not None:
+            if count >= self.fw_count:
+                self.fw_seen += count - self.fw_count
+            elif t_ms < self.fw_t:        # ESP32 rebooted: it counts from 0 again
+                self.fw_seen += count
+            else:                         # a mangled line, not a real count
+                return
+        self.fw_count, self.fw_t = count, t_ms
+
+    def step(self):
+        """Call once a second. Returns (errors, reads) over the window."""
+        self.history.append((self.good, self.zeros + self.fw_seen))
+        good = self.history[-1][0] - self.history[0][0]
+        bad = self.history[-1][1] - self.history[0][1]
+        return bad, good + bad
+
+
 class Esp32Bridge(Node):
     def __init__(self):
         super().__init__('esp32_bridge')
@@ -71,6 +105,7 @@ class Esp32Bridge(Node):
         self.imu_auto_level = p('imu_auto_level', True)
         self.imu_R = None         # IMU board -> level rotation, measured at rest
         self.level_buf = []
+        self.imu_stats = ImuErrorStats()
         self.drive_pwm = int(p('drive_pwm', 0))   # 0 = keep the firmware default (200)
         self.fw_watchdog_ms = int(p('esp32_watchdog_ms', 1000))   # ESP32 stops by itself; 0 = off
         self.heartbeat_s = p('heartbeat_s', 0.3)
@@ -89,6 +124,7 @@ class Esp32Bridge(Node):
         self.pub_sent = self.create_publisher(String, 'rover/sent', 10)
         self.pub_rx = self.create_publisher(String, 'rover/esp32_rx', 10)
         self.pub_imu = self.create_publisher(Imu, 'imu', 50)
+        self.pub_imu_err = self.create_publisher(DiagnosticStatus, 'imu/read_errors', 10)
         self.create_subscription(String, 'rover/cmd', self._on_char, 10)
         self.create_subscription(Twist, 'cmd_vel', self._on_twist, 10)
         if self.use_safety:
@@ -97,6 +133,7 @@ class Esp32Bridge(Node):
 
         self._open()
         self.create_timer(0.05, self._tick)
+        self.create_timer(1.0, self._report_imu_errors)
         self.get_logger().info(
             f'Listening on rover/cmd and cmd_vel -> {self.port} @ {self.baud} '
             f'(watchdog {self.watchdog_s}s, ToF safety {"on" if self.use_safety else "off"})')
@@ -314,11 +351,40 @@ class Esp32Bridge(Node):
         self.get_logger().info(f'IMU board is tilted {tilt:.1f} deg from level - compensating')
         return True
 
+    def _report_imu_errors(self):
+        st = self.imu_stats
+        bad, reads = st.step()
+        rate = 100.0 * bad / reads if reads else 0.0
+        high = rate > 1.0 and reads >= 100      # under 1 s of data, one error is already > 1 %
+        fw = 'not reported (old firmware)' if st.fw_count is None else str(st.fw_count)
+        if high:
+            self.get_logger().warn(
+                f'IMU: {rate:.1f} % of reads failed in the last 10 s ({bad} of {reads}). '
+                'Motor noise on the I2C wires?', throttle_duration_sec=10.0)
+        level = DiagnosticStatus.WARN if high else DiagnosticStatus.OK
+        text = f'{rate:.1f} % of reads failed in the last 10 s'
+        if reads == 0:      # calibrating (~20 s after an ESP32 reboot), unplugged or a dead I2C bus
+            level, text = DiagnosticStatus.STALE, 'no IMU data in the last 10 s'
+        self.pub_imu_err.publish(DiagnosticStatus(
+            level=level, name='imu read errors', hardware_id='ICM-20948', message=text,
+            values=[KeyValue(key='firmware_read_errors', value=fw),
+                    KeyValue(key='zero_samples_dropped', value=str(st.zeros)),
+                    KeyValue(key='good_samples', value=str(st.good)),
+                    KeyValue(key='error_rate_percent_10s', value=f'{rate:.2f}')]))
+
     def _publish_imu(self, text):
         try:
-            _, ax, ay, az, gx, gy, gz, _, yaw = (float(v) for v in text.split(','))
+            t_ms, ax, ay, az, gx, gy, gz, _, yaw, *extra = (float(v) for v in text.split(','))
         except ValueError:
             return
+        if len(extra) > 1:
+            return
+        if extra:
+            self.imu_stats.firmware(t_ms, int(extra[0]))
+        if ax == ay == az == 0.0:     # failed I2C read: a working accelerometer always sees gravity
+            self.imu_stats.zeros += 1
+            return
+        self.imu_stats.good += 1
         m = Imu()
         m.header.stamp = self.get_clock().now().to_msg()
         m.header.frame_id = self.imu_frame

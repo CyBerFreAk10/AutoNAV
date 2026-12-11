@@ -30,6 +30,18 @@ float yaw = 0.0f;
 bool imuOk    = false;
 bool streamOn = true;
 
+// I2C health. Motor noise makes some reads fail; those samples are dropped, never sent as zeros.
+const int           I2C_FAILS_BEFORE_RECOVERY = 20;
+const unsigned long I2C_RECOVERY_GAP_MS       = 1000;    // at most one bus restart per second
+const unsigned long READ_ERROR_REPORT_MS      = 10000;
+
+uint32_t readErrors = 0;       // samples lost to a failed accel/gyro read (10th CSV field)
+uint32_t pollErrors = 0;       // failed data-ready polls (retried at once, no sample lost)
+int      readFailsInRow = 0;
+int      pollFailsInRow = 0;
+uint32_t busRestarts = 0;
+unsigned long lastBusRestart = 0;
+
 
 // ================= L298N =================
 //
@@ -154,12 +166,60 @@ void wr(uint8_t reg, uint8_t val) {
   Wire.endTransmission();
 }
 
-uint8_t rd(uint8_t reg) {
+// Reads n bytes starting at reg. False if they did not all arrive; partial data is thrown away.
+bool rdBytes(uint8_t reg, uint8_t *buf, uint8_t n) {
   Wire.beginTransmission(ICM_ADDR);
   Wire.write(reg);
   Wire.endTransmission(false);
-  Wire.requestFrom((uint8_t)ICM_ADDR, (uint8_t)1);
-  return Wire.available() ? Wire.read() : 0xFF;
+  Wire.requestFrom((uint8_t)ICM_ADDR, n);
+
+  if (Wire.available() < n) {
+    while (Wire.available()) Wire.read();
+    return false;
+  }
+  for (uint8_t i = 0; i < n; i++) buf[i] = Wire.read();
+  return true;
+}
+
+uint8_t rd(uint8_t reg) {
+  uint8_t v;
+  return rdBytes(reg, &v, 1) ? v : 0xFF;
+}
+
+// Call after every IMU read. Restarts the I2C bus after 20 failures in a row.
+void trackRead(bool ok, int &failsInRow, uint32_t &errors) {
+  if (ok) {
+    failsInRow = 0;
+    return;
+  }
+  errors++;
+  if (++failsInRow < I2C_FAILS_BEFORE_RECOVERY) return;
+  if (busRestarts && millis() - lastBusRestart < I2C_RECOVERY_GAP_MS) return;
+
+  // Wire.begin() does nothing on a bus that is already running, so end() has to come first.
+  Wire.end();
+  Wire.begin(21, 22);
+  Wire.setClock(100000);
+  busRestarts++;
+  lastBusRestart = millis();
+  Serial.printf("# IMU I2C bus restarted after %d failed reads in a row (restart %lu)\n",
+                failsInRow, (unsigned long)busRestarts);
+  failsInRow = 0;
+}
+
+// Every 10 s, but only if something failed since the last report.
+void reportReadErrors() {
+  static unsigned long lastReport = 0;
+  static uint32_t lastRead = 0, lastPoll = 0;
+
+  if (millis() - lastReport < READ_ERROR_REPORT_MS) return;
+  lastReport = millis();
+  if (readErrors != lastRead)
+    Serial.printf("# IMU read errors: %lu\n", (unsigned long)readErrors);
+  if (pollErrors != lastPoll)
+    Serial.printf("# IMU data-ready poll errors: %lu\n", (unsigned long)pollErrors);
+  lastRead = readErrors;
+  lastPoll = pollErrors;
 }
 
 void bank(uint8_t b) {
@@ -209,27 +269,30 @@ void dumpConfig() {
   Serial.println("# expect: 10, 0x1B, 10, 0x19");
 }
 
+// A failed register read means "not ready", never "ready".
 bool dataReady() {
-  return rd(INT_STATUS_1) & 0x01;
+  uint8_t status;
+  bool ok = rdBytes(INT_STATUS_1, &status, 1);
+  trackRead(ok, pollFailsInRow, pollErrors);
+  return ok && (status & 0x01);
 }
 
-void readAGT(float *a, float *g, float *t) {
-  Wire.beginTransmission(ICM_ADDR);
-  Wire.write(ACCEL_XOUT_H);
-  Wire.endTransmission(false);
-  Wire.requestFrom((uint8_t)ICM_ADDR, (uint8_t)14);
-
-  if (Wire.available() < 14)
-    return;
+// False if the read failed; a, g and t are then left untouched and must not be used.
+bool readAGT(float *a, float *g, float *t) {
+  uint8_t b[14];
+  bool ok = rdBytes(ACCEL_XOUT_H, b, sizeof(b));
+  trackRead(ok, readFailsInRow, readErrors);
+  if (!ok) return false;
 
   int16_t raw[7];
   for (int i = 0; i < 7; i++)
-    raw[i] = (int16_t)((Wire.read() << 8) | Wire.read());
+    raw[i] = (int16_t)((b[2 * i] << 8) | b[2 * i + 1]);
 
   for (int i = 0; i < 3; i++) a[i] = raw[i] * ACC_SCALE;
   for (int i = 0; i < 3; i++) g[i] = raw[i + 3] * GYR_SCALE;
 
   *t = (raw[6] / 333.87f) + 21.0f;
+  return true;
 }
 
 void calibrateGyro() {
@@ -241,8 +304,7 @@ void calibrateGyro() {
 
   int n = 0;
   while (n < CAL_SAMPLES && millis() < deadline) {
-    if (dataReady()) {
-      readAGT(a, g, &t);
+    if (dataReady() && readAGT(a, g, &t)) {
       sx += g[0];
       sy += g[1];
       sz += g[2];
@@ -403,7 +465,7 @@ void setup() {
   }
 
   printHelp();
-  Serial.println("# t_ms,ax_mg,ay_mg,az_mg,gx_dps,gy_dps,gz_dps,temp_C,yaw_deg");
+  Serial.println("# t_ms,ax_mg,ay_mg,az_mg,gx_dps,gy_dps,gz_dps,temp_C,yaw_deg,read_errors");
 
   lastMicros = micros();
 }
@@ -414,10 +476,10 @@ void setup() {
 void loop() {
   pollSerial();
 
-  if (imuOk && dataReady()) {
-    float a[3] = {0}, g[3] = {0}, t = 0;
-    readAGT(a, g, &t);
-
+  // On a failed read nothing happens here: lastMicros stays, so the next good sample's dt spans
+  // the gap and yaw stays right.
+  float a[3] = {0}, g[3] = {0}, t = 0;
+  if (imuOk && dataReady() && readAGT(a, g, &t)) {
     unsigned long now = micros();
     float dt = (now - lastMicros) * 1e-6f;
     lastMicros = now;
@@ -429,12 +491,14 @@ void loop() {
     yaw += gz * dt;   // keeps integrating even with stream off
 
     if (streamOn) {
-      Serial.printf("%lu,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.2f,%.3f\n",
+      Serial.printf("%lu,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.2f,%.3f,%lu\n",
                     now / 1000,
                     a[0] * 1000.0f, a[1] * 1000.0f, a[2] * 1000.0f,
-                    gx, gy, gz, t, yaw);
+                    gx, gy, gz, t, yaw, (unsigned long)readErrors);
     }
   }
+
+  if (imuOk) reportReadErrors();
 
   updateMotors();
 }

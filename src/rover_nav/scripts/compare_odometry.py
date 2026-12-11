@@ -11,6 +11,10 @@ Estimators
   gyro    laser forward speed + heading integrated from /imu yaw rate only
   fused   pose on /odometry/filtered   (robot_localization EKF)
 
+IMU samples with |acceleration| < 1 m/s^2 are failed sensor reads (all zeros). They are counted per
+bag and left out of the gyro heading. The EKF saw them when the bag was recorded, so `fused` still
+contains their effect.
+
 Usage (on the Pi or a ROS 2 laptop, after `source /opt/ros/jazzy/setup.bash`):
   python3 compare_odometry.py ~/autonav_logs/loop_*/          # many runs
   python3 compare_odometry.py bag_dir --truth "5,0,0" --plot
@@ -23,6 +27,8 @@ import statistics as st
 import sys
 
 import numpy as np
+
+MIN_ACC = 1.0   # m/s^2; gravity alone is 9.8, so less than this is a failed IMU read
 
 
 # ------------------------------------------------------------------ analysis (no ROS)
@@ -59,6 +65,12 @@ def gyro_dead_reckon(odom, imu):
     x = odom[0, 1] + np.cumsum(vx * np.cos(yaw) * dt)
     y = odom[0, 2] + np.cumsum(vx * np.sin(yaw) * dt)
     return np.column_stack([t, x, y, yaw])
+
+
+def split_failed_reads(imu):
+    """imu: (M,3) t,wz,|acc| -> ((K,2) t,wz of the good samples, number of failed reads)."""
+    ok = imu[:, 2] >= MIN_ACC
+    return imu[ok, :2], int(np.count_nonzero(~ok))
 
 
 def clip(traj, t0, t1):
@@ -114,7 +126,8 @@ def read_bag(path, odom_topic, fused_topic, imu_topic):
         m = deserialize_message(data, cls[topic])
         t = t_ns * 1e-9
         if topic == imu_topic:
-            rows[topic].append((t, m.angular_velocity.z))
+            a = m.linear_acceleration
+            rows[topic].append((t, m.angular_velocity.z, math.sqrt(a.x ** 2 + a.y ** 2 + a.z ** 2)))
         else:
             p, q = m.pose.pose.position, m.pose.pose.orientation
             rows[topic].append((t, p.x, p.y, yaw_from_q(q.x, q.y, q.z, q.w), m.twist.twist.linear.x))
@@ -137,14 +150,20 @@ def main():
     tx, ty, tth = (float(v) for v in a.truth.split(","))
     truth = (tx, ty, math.radians(tth))
 
-    rows, per = [], {}
+    rows, per, failed = [], {}, []
     for b in a.bags:
         odom, fused, imu = read_bag(b, a.odom, a.fused, a.imu)
+        n_bad = n_imu = ""              # blank in the CSV = the bag has no IMU data
+        if imu is not None:
+            n_imu = len(imu)
+            imu, n_bad = split_failed_reads(imu)
+            failed.append((b, n_bad, n_imu))
         res = evaluate(odom, fused, imu, truth)
         for k, r in res.items():
             rows.append(dict(bag=b, estimator=k, path_m=round(r["path"], 3), pos_err_m=round(r["pos_err"], 4),
                              err_pct=round(r["err_pct"], 2), yaw_err_deg=round(r["yaw_err_deg"], 2),
-                             end_dx=round(r["end"][0], 4), end_dy=round(r["end"][1], 4), end_dyaw_deg=round(r["end"][2], 2)))
+                             end_dx=round(r["end"][0], 4), end_dy=round(r["end"][1], 4), end_dyaw_deg=round(r["end"][2], 2),
+                             imu_samples=n_imu, imu_failed_reads=n_bad))
             per.setdefault(k, []).append(r)
         if a.plot:
             import matplotlib
@@ -163,6 +182,10 @@ def main():
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         w.writeheader(); w.writerows(rows)
 
+    if failed:
+        print("\nIMU failed reads (|acc| < 1 m/s^2), left out of the gyro heading:")
+        for b, n_bad, n_imu in failed:
+            print(f"  {b.rstrip('/').split('/')[-1]:<20}{n_bad:>6} of {n_imu:<7} ({100 * n_bad / n_imu:.1f} %)")
     print(f"\n{len(a.bags)} run(s), truth = {a.truth}   (per-run rows in {a.csv})\n")
     print(f"{'estimator':<10}{'pos err [m]':>18}{'err % of path':>18}{'|yaw err| [deg]':>20}")
     for k in ("laser", "gyro", "fused"):

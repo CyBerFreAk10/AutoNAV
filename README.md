@@ -104,7 +104,7 @@ AutoNav is a fully autonomous ground vehicle designed for comprehensive warehous
 1.  Flash `ESP32_Code.ino` using the Arduino IDE (ESP32 board package).
 2.  Open the Serial Monitor at **115200 baud**, line ending **Newline**.
 3.  The firmware initializes and calibrates the IMU gyro (2000 samples). **Do not move the rover during this time.**
-4.  Once calibrated, it streams IMU data as CSV: `t_ms,ax_mg,ay_mg,az_mg,gx_dps,gy_dps,gz_dps,temp_C,yaw_deg`.
+4.  Once calibrated, it streams IMU data as CSV: `t_ms,ax_mg,ay_mg,az_mg,gx_dps,gy_dps,gz_dps,temp_C,yaw_deg,read_errors` (`read_errors` = IMU reads lost to I2C errors since boot; the bridge needs to be at least as new as this firmware, an older one ignores 10-field lines).
 5.  Use the commands below to verify the motors before using ROS.
 
 ### Serial commands
@@ -537,6 +537,7 @@ ros2 service call /slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGrap
 | `/rover/cmd` | `std_msgs/String` | teleop, dashboard → bridge |
 | `/rover/sent`, `/rover/esp32_rx` | `std_msgs/String` | bridge → dashboard, teleop |
 | `/imu` | `sensor_msgs/Imu` | bridge |
+| `/imu/read_errors` | `diagnostic_msgs/DiagnosticStatus` | bridge (failed IMU reads, 1 Hz; WARN above 1 % over 10 s) |
 | `/tof/*` | see [vl53l5cx_ros](#vl53l5cx_ros---tof-sensor-obstacle--cliff-detection) | ToF nodes |
 | `/initialpose` | `geometry_msgs/PoseWithCovarianceStamped` | localizer, dashboard → slam_toolbox |
 | `/localization/score`, `/localization/status` | `Float32`, `String` (JSON) | global_localizer |
