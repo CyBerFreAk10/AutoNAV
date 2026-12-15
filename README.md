@@ -358,7 +358,7 @@ Parameters (`config/vl53l5cx.yaml`): `resolution` (8 → 8x8 up to 15 Hz, 4 → 
 
 **Hazard detection (`tof_hazard_node`)** - converts every zone into a 3D point in `base_link` using the mount height and tilt:
 
-* **Obstacle**: point higher than `obstacle_min_height` (3 cm) and closer than `obstacle_max_distance` (0.6 m).
+* **Obstacle**: point higher than `obstacle_min_height` (3 cm) and closer to the rover's front edge than the stop distance = `obstacle_safety_margin` + speed × `obstacle_latency_s` + speed² / (2 × `obstacle_brake_decel`). Set `front_edge_x_m` (sensor to front edge), and set `obstacle_speed_mps` to the rover's top speed if it drives faster than 0.5 m/s. `ros2 run vl53l5cx_ros tof_debug` shows every zone.
 * **Cliff**: point lower than `cliff_min_drop` (4 cm) below the floor, or no return where floor is expected within `cliff_max_floor_range` (if `invalid_is_cliff`).
 * Requires `min_zones` agreeing zones for `debounce_frames` consecutive frames.
 
@@ -376,6 +376,8 @@ It measures the real height, tilt and range model and saves them to `~/.ros/vl53
 |---|---|
 | `tof/obstacle_detected`, `tof/cliff_detected` | `std_msgs/Bool` |
 | `tof/nearest_obstacle` | `std_msgs/Float32` (m, inf = none) |
+| `tof/stop_distance` | `std_msgs/Float32` (m ahead of the front edge) |
+| `tof/hazard_event` | `std_msgs/String` (JSON: each trigger with gap, speed, stop distance) |
 | `tof/zone_class` | `std_msgs/Int8MultiArray` (0 clear, 1 obstacle, 2 cliff, -1 unknown) |
 | `tof/points`, `tof/hazard_points` | `sensor_msgs/PointCloud2` in `base_link` (hazards usable in a Nav2 costmap) |
 

@@ -207,9 +207,20 @@ class Esp32Bridge(Node):
     # ------------------------------------------------------------------ ToF safety
     def _on_obstacle(self, m):
         self.obstacle, self.last_tof = m.data, time.monotonic()
+        self._stop_if_unsafe()
 
     def _on_cliff(self, m):
         self.cliff, self.last_tof = m.data, time.monotonic()
+        self._stop_if_unsafe()
+
+    def _stop_if_unsafe(self):
+        """Cancel an active forward command."""
+        if self.ser is None:      # link down: the ESP32's own watchdog stops the motors
+            return
+        hazard = self._hazard() if self.sent == 'w' else None
+        if hazard:
+            self._write('x')      # before logging: every ms counts
+            self.get_logger().warn(f'{hazard} - stopping')
 
     def _hazard(self):
         """Why forward driving is unsafe right now, or None."""
@@ -259,11 +270,9 @@ class Esp32Bridge(Node):
                 and time.monotonic() - self.last_cmd_time > self.watchdog_s):
             self.get_logger().warn('No commands received - stopping (watchdog)')
             self._write('x')
-        # safety while already driving forward
-        hazard = self._hazard() if self.sent == 'w' else None
-        if hazard:
-            self.get_logger().warn(f'{hazard} - stopping')
-            self._write('x')
+        # safety while already driving forward (the flags also do this as soon as they arrive;
+        # here it catches a silent ToF node)
+        self._stop_if_unsafe()
         # heartbeat: keep the ESP32 watchdog fed while moving
         if (self.fw_watchdog_ms > 0 and self.sent in ('w', 's', 'a', 'd')
                 and time.monotonic() - self.last_write > self.heartbeat_s):

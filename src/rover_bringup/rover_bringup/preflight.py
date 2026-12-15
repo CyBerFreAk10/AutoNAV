@@ -456,31 +456,35 @@ def tof_floor(r, frames, calibrate):
             r.add(FAIL, 'ToF floor calibration', 'too few valid floor zones',
                   'tilt the sensor further down at the floor')
             return
-        res, h, t, model = fits[0]
+        f = fits[0]
+        res, h, t, model, roll = (f['residual'], f['height'], f['tilt_deg'], f['model'],
+                                  f['roll_deg'])
         if res > 0.05:
             flipped = fit_floor(med[::-1], 8, fov)
             hint = ('rows look upside-down: set flip_vertical: true in vl53l5cx.yaml'
-                    if flipped and flipped[0][0] < res * 0.5 else
-                    'put the rover on flat floor with ~1 m clear ahead (no walls, no feet)')
+                    if flipped and flipped[0]['residual'] < res * 0.5 else
+                    'put the rover on flat floor with nothing within 0.5 m ahead')
             r.add(FAIL, 'ToF floor calibration', f'poor floor fit ({res * 100:.1f}% residual) - '
                   'not saved', hint)
             return
         os.makedirs(os.path.dirname(cal_file), exist_ok=True)
-        with open(cal_file, 'w') as f:
+        with open(cal_file, 'w') as out:
             yaml.safe_dump({'mount_height_m': round(h, 4), 'tilt_down_deg': round(t, 2),
+                            'roll_deg': roll, 'floor_zones': f['zones'],
                             'range_model': model, 'fit_residual': round(res, 4),
-                            'calibrated': time.strftime('%Y-%m-%d %H:%M:%S') + ' (preflight)'}, f)
-        r.add(PASS, 'ToF floor calibration', f'measured height {h * 100:.1f} cm, tilt {t:.1f} deg '
-              f'({res * 100:.1f}% fit) - saved to {cal_file}')
+                            'calibrated': time.strftime('%Y-%m-%d %H:%M:%S') + ' (preflight)'}, out)
+        r.add(PASS, 'ToF floor calibration', f'measured height {h * 100:.1f} cm, tilt {t:.1f} deg, '
+              f'roll {roll:.1f} deg ({res * 100:.1f}% fit) - saved to {cal_file}')
     elif not os.path.exists(cal_file):
         return            # check_config already warned
     else:
         c = yaml.safe_load(open(cal_file)) or {}
         h, t = float(c.get('mount_height_m', 0.06)), float(c.get('tilt_down_deg', 15.0))
         model = c.get('range_model', 'perpendicular')
+        roll = float(c.get('roll_deg', 0.0))
     # Does the (new or saved) geometry match what the sensor sees? Zones that should see the
     # floor within 0.6 m are compared with the measurement.
-    geo = TofGeometry(8, h, t, model, fov)
+    geo = TofGeometry(8, h, t, model, fov, roll_deg=roll)
     exp = geo.floor_range
     zones = np.isfinite(exp) & (exp < 0.6)
     if zones.sum() == 0:
