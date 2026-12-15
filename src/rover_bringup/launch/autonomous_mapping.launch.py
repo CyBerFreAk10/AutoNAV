@@ -34,7 +34,12 @@ def setup(context):
     actions.append(Node(package='rover_control', executable='esp32_bridge', name='esp32_bridge',
                         output='screen',
                         parameters=[_share('rover_control', 'config', 'esp32_bridge.yaml'),
-                                    {'port': esp_port}]))
+                                    {'port': esp_port},
+                                    # without the sensor the bridge would block forward for good
+                                    {} if tof else {'use_tof_safety': False}]))
+    if not tof:
+        actions.append(LogInfo(msg='WARNING: tof:=false - no cliff/obstacle stop on the ESP32 '
+                                   'bridge. Manual forward driving is unprotected.'))
 
     actions.append(IncludeLaunchDescription(
         PythonLaunchDescriptionSource(_share('rover_nav', 'launch', 'mapping.launch.py')),
@@ -64,7 +69,8 @@ def generate_launch_description():
         DeclareLaunchArgument('map_name', default_value='', description='name for the saved map'),
         DeclareLaunchArgument('maps_dir', default_value='~/maps'),
         DeclareLaunchArgument('tof', default_value='true',
-                              description='run the ToF sensor and let the explorer use it'),
+                              description='run the ToF sensor and its cliff/obstacle stop; '
+                                          'false = drive forward without that protection'),
         DeclareLaunchArgument('dashboard', default_value='true'),
         DeclareLaunchArgument('esp32_port', default_value='', description='override the ESP32 port'),
         DeclareLaunchArgument('lidar_port', default_value='', description='override the lidar port'),

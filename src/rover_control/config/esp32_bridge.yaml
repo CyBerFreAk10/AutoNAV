@@ -11,4 +11,5 @@ esp32_bridge:
     cmd_vel_deadband: 0.05
     esp32_watchdog_ms: 1000  # ESP32 stops on its own if the Pi/bridge/USB dies (0 = off)
     heartbeat_s: 0.3         # re-send the current motion command this often while moving
+    imu_auto_level: true     # measure the IMU board's tilt at rest and rotate /imu so z is up
     drive_pwm: 0             # 1-255 sets the ESP32 w/a/s/d speed ('v' command); 0 = firmware default 200
