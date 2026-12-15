@@ -24,6 +24,7 @@ setup(
             'tof_matrix_viewer = vl53l5cx_ros.matrix_viewer:main',
             'tof_heatmap_viewer = vl53l5cx_ros.heatmap_viewer:main',
             'tof_hazard_node = vl53l5cx_ros.hazard_node:main',
+            'tof_debug = vl53l5cx_ros.tof_debug:main',
             'tof_geometry = vl53l5cx_ros.geometry_tool:main',
         ],
     },

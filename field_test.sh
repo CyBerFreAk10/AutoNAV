@@ -73,7 +73,8 @@ STAMP="$(date +%Y%m%d_%H%M%S)"
 BAG_PID=""
 if (( RECORD )); then
   ros2 bag record -o "$LOGDIR/bag_$STAMP" /scan /odom /tf /tf_static /imu /cmd_vel /rover/sent \
-    /tof/distance_mm /tof/obstacle_detected /tof/cliff_detected /explorer/state /map \
+    /tof/distance_mm /tof/obstacle_detected /tof/cliff_detected \
+    /tof/hazard_event /tof/stop_distance /explorer/state /map \
     > "$LOGDIR/bag_$STAMP.log" 2>&1 &
   BAG_PID=$!
   echo "== Recording rosbag to $LOGDIR/bag_$STAMP"

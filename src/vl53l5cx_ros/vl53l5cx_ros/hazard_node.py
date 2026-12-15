@@ -1,19 +1,30 @@
 """Obstacle + cliff detection from a downward-tilted VL53L5CX.
 
 Every valid zone is turned into a 3D point in the robot base frame (floor = z 0):
-  point higher than obstacle_min_height and closer than obstacle_max_distance -> OBSTACLE
+  point higher than obstacle_min_height and closer than the stop distance      -> OBSTACLE
   point lower than -cliff_min_drop (ray went past an edge)                     -> CLIFF
   zone should see floor within cliff_max_floor_range but returns nothing        -> CLIFF
                                                                     (if invalid_is_cliff)
+The stop distance is measured from the rover's front edge and grows with speed:
+  safety margin + speed x latency + braking distance   (see hazard.py)
+Obstacles trigger on the raw frame; the per-zone median and the debounce only delay clearing
+them, and still apply in full to cliffs.
+
 Subscribes  tof/distance_mm (Int16MultiArray, -1 = invalid)
+            <speed_topic>   (nav_msgs/Odometry, forward speed; optional)
 Publishes   tof/obstacle_detected (Bool)   tof/cliff_detected (Bool)
             tof/nearest_obstacle  (Float32, m ahead of base frame origin, inf = none)
             tof/zone_class (Int8MultiArray: 0 clear, 1 obstacle, 2 cliff, -1 unknown)
+            tof/stop_distance (Float32, m ahead of the front edge, as used right now)
+            tof/hazard_event  (String, JSON: every trigger, and the gap left 1 s after an
+                               obstacle trigger; only with log_triggers)
             tof/points  (PointCloud2, all valid points, base frame)
             tof/hazard_points (PointCloud2, obstacles + cliff markers, for a Nav2 costmap)
 Service     tof/calibrate_floor (std_srvs/Trigger): with the robot on flat, clear floor,
             measures the real mounting height + tilt and saves them.
 """
+import json
+import math
 import os
 import threading
 import time
@@ -26,15 +37,15 @@ import yaml
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import Bool, Float32, Header, Int16MultiArray, Int8MultiArray, \
-    MultiArrayDimension
+    MultiArrayDimension, String
 from std_srvs.srv import Trigger
 
 from .geometry import TofGeometry, fit_floor
-
-CLEAR, OBSTACLE, CLIFF, UNKNOWN = 0, 1, 2, -1
+from .hazard import CLIFF, DEFAULTS, OBSTACLE, ObstacleFlag, classify, load_calibration, stop_gap
 
 
 class Debounce:
@@ -55,18 +66,7 @@ class HazardNode(Node):
         super().__init__('tof_hazard_node')
         p = lambda name, default: self.declare_parameter(name, default).value  # noqa: E731
         self.base_frame = p('base_frame', 'base_link')
-        self.height = p('mount_height_m', 0.10)
-        self.tilt_deg = p('tilt_down_deg', 20.0)
-        self.model = p('range_model', 'radial')
-        self.fov = p('fov_deg', 45.0)
-        self.x_off = p('mount_x_m', 0.0)
-        self.y_off = p('mount_y_m', 0.0)
-        self.obst_min_h = p('obstacle_min_height', 0.03)
-        self.obst_max_h = p('obstacle_max_height', 0.50)
-        self.obst_max_d = p('obstacle_max_distance', 0.60)
-        self.cliff_drop = p('cliff_min_drop', 0.04)
-        self.cliff_max_floor = p('cliff_max_floor_range', 0.80)
-        self.invalid_is_cliff = p('invalid_is_cliff', True)
+        self.p = {k: p(k, d) for k, d in DEFAULTS.items()}   # what counts as a hazard
         self.min_zones = p('min_zones', 2)
         # obstacles need this many zones to agree (cliffs keep min_zones)
         self.obst_min_zones = p('obstacle_min_zones', self.min_zones)
@@ -79,9 +79,13 @@ class HazardNode(Node):
         self.calib_frames = p('calibration_frames', 30)
         if p('use_calibration', True):
             self._load_calibration()
+        self.speed_topic = p('speed_topic', 'odom')
+        self.log_triggers = p('log_triggers', True)
+        self.speed = None            # (forward m/s, monotonic time)
+        self.rest_check = None       # when to report the gap left after an obstacle trigger
 
         self.geo = None
-        self.obst_db = Debounce(self.debounce_n)
+        self.obst_flag = ObstacleFlag(self.obst_min_zones, self.debounce_n)
         self.cliff_db = Debounce(self.debounce_n)
         self._collect = None
         self._lock = threading.Lock()
@@ -89,6 +93,9 @@ class HazardNode(Node):
         cb = ReentrantCallbackGroup()
         self.create_subscription(Int16MultiArray, 'tof/distance_mm', self._cb, 10,
                                  callback_group=cb)
+        self.create_subscription(Odometry, self.speed_topic, self._on_odom, 10, callback_group=cb)
+        self.pub_stop = self.create_publisher(Float32, 'tof/stop_distance', 10)
+        self.pub_event = self.create_publisher(String, 'tof/hazard_event', 10)
         self.pub_obst = self.create_publisher(Bool, 'tof/obstacle_detected', 10)
         self.pub_cliff = self.create_publisher(Bool, 'tof/cliff_detected', 10)
         self.pub_near = self.create_publisher(Float32, 'tof/nearest_obstacle', 10)
@@ -99,16 +106,17 @@ class HazardNode(Node):
 
     # ---------------------------------------------------------------- calibration
     def _load_calibration(self):
-        if not os.path.exists(self.calib_file):
+        if load_calibration(self.calib_file, self.p):
+            self.get_logger().info(f'Loaded floor calibration from {self.calib_file}')
+        else:
             self.get_logger().info(f'No floor calibration at {self.calib_file}; using parameters. '
                                    'Run: ros2 service call /tof/calibrate_floor std_srvs/srv/Trigger')
-            return
-        with open(self.calib_file) as f:
-            c = yaml.safe_load(f) or {}
-        self.height = float(c.get('mount_height_m', self.height))
-        self.tilt_deg = float(c.get('tilt_down_deg', self.tilt_deg))
-        self.model = c.get('range_model', self.model)
-        self.get_logger().info(f'Loaded floor calibration from {self.calib_file}')
+
+    def _refuse(self, resp, msg):
+        """A failed calibration must show in the log too: the old one stays in use."""
+        self.get_logger().error(f'Floor calibration NOT saved, the old one stays in use: {msg}')
+        resp.success, resp.message = False, 'NOT SAVED. ' + msg
+        return resp
 
     def _calibrate(self, req, resp):
         with self._lock:
@@ -122,43 +130,66 @@ class HazardNode(Node):
         with self._lock:
             frames, self._collect = self._collect, None
         if len(frames) < 5:
-            resp.success, resp.message = False, 'No data on tof/distance_mm - is the driver running?'
-            return resp
+            return self._refuse(resp, 'No data on tof/distance_mm - is the driver running?')
 
         stack = np.stack(frames)  # (k, n, n) metres, NaN invalid
         valid_frac = np.mean(np.isfinite(stack), axis=0)
-        with np.errstate(all='ignore'):
+        with warnings.catch_warnings():   # all-NaN zones -> NaN, without a warning
+            warnings.simplefilter('ignore', RuntimeWarning)
             med = np.nanmedian(stack, axis=0)
         med[valid_frac < 0.8] = np.nan
         n = med.shape[0]
-        fits = fit_floor(med, n, self.fov)
-        flipped = fit_floor(med[::-1], n, self.fov)
+        fits = fit_floor(med, n, self.p['fov_deg'])
         if not fits:
-            resp.success = False
-            resp.message = 'Too few valid floor zones - point the sensor more at the floor.'
-            return resp
-        res, h, t, model = fits[0]
-        if res > 0.05:
-            msg = (f'Poor floor fit (residual {res * 100:.1f}%). Make sure only flat floor is in '
-                   'view (clear ~1 m ahead, no walls).')
-            if flipped and flipped[0][0] < res * 0.5:
+            return self._refuse(resp, 'Too few zones see floor. Use flat floor with nothing within '
+                                      '0.5 m ahead, or point the sensor more at the floor.')
+        f = fits[0]
+        if f['residual'] > 0.05:
+            flipped = fit_floor(med[::-1], n, self.p['fov_deg'])
+            msg = (f'Poor floor fit (residual {f["residual"] * 100:.1f}%). Use flat floor with '
+                   'nothing within 0.5 m ahead.')
+            if flipped and flipped[0]['residual'] < f['residual'] * 0.5:
                 msg += ' The rows look upside-down: set flip_vertical: true in vl53l5cx.yaml.'
-            resp.success, resp.message = False, msg
-            return resp
+            return self._refuse(resp, msg)
 
-        self.height, self.tilt_deg, self.model = h, t, model
+        self.p.update(mount_height_m=f['height'], tilt_down_deg=f['tilt_deg'],
+                      roll_deg=f['roll_deg'], range_model=f['model'])
         self.geo = None  # rebuild with new numbers
         os.makedirs(os.path.dirname(self.calib_file), exist_ok=True)
-        with open(self.calib_file, 'w') as f:
-            yaml.safe_dump({'mount_height_m': round(h, 4), 'tilt_down_deg': round(t, 2),
-                            'range_model': model, 'fit_residual': round(res, 4),
-                            'calibrated': time.strftime('%Y-%m-%d %H:%M:%S')}, f)
-        others = ', '.join(f'{m}: {r * 100:.1f}%' for r, _, _, m in fits)
+        with open(self.calib_file, 'w') as out:
+            yaml.safe_dump({'mount_height_m': round(f['height'], 4), 'tilt_down_deg': f['tilt_deg'],
+                            'roll_deg': f['roll_deg'], 'range_model': f['model'],
+                            'fit_residual': round(f['residual'], 4), 'floor_zones': f['zones'],
+                            'calibrated': time.strftime('%Y-%m-%d %H:%M:%S')}, out)
         resp.success = True
-        resp.message = (f'Measured height {h * 100:.1f} cm, tilt {t:.1f} deg below horizontal, '
-                        f'{model} ranges (fit residual {others}). Saved to {self.calib_file}')
+        resp.message = (f'Measured height {f["height"] * 100:.1f} cm, tilt {f["tilt_deg"]:.1f} deg '
+                        f'below horizontal, roll {f["roll_deg"]:.1f} deg, {f["model"]} ranges '
+                        f'(residual {f["residual"] * 100:.1f}%, {f["zones"]} floor zones). '
+                        f'Saved to {self.calib_file}')
         self.get_logger().info(resp.message)
         return resp
+
+    # ---------------------------------------------------------------- speed + event log
+    def _on_odom(self, m):
+        self.speed = (m.twist.twist.linear.x, time.monotonic())
+
+    def _speed_now(self):
+        """Measured forward speed, or None if there is no recent odometry."""
+        s = self.speed
+        return s[0] if s and time.monotonic() - s[1] < 0.5 else None
+
+    def _event(self, kind, gap, stop, speed, zones=None):
+        if not self.log_triggers:
+            return
+        t = self.get_clock().now().nanoseconds * 1e-9
+        gap = None if gap is None or not math.isfinite(gap) else round(gap, 3)
+        self.pub_event.publish(String(data=json.dumps({
+            't': round(t, 3), 'event': kind, 'gap_m': gap, 'stop_distance_m': round(stop, 3),
+            'speed_mps': None if speed is None else round(speed, 3), 'zones': zones})))
+        v = 'unknown' if speed is None else f'{speed:.2f} m/s'
+        g = 'none in view' if gap is None else f'{gap * 100:.1f} cm ahead of the front edge'
+        self.get_logger().info(f'HAZARD {kind}: nearest obstacle {g}, speed {v}, '
+                               f'stop distance {stop * 100:.1f} cm')
 
     # ---------------------------------------------------------------- detection
     def _cb(self, msg):
@@ -171,6 +202,7 @@ class HazardNode(Node):
                 self._collect.append(r)
                 return  # don't trigger hazards while calibrating
 
+        raw_r = r
         if self.smooth_n > 1:
             if self._hist and self._hist[-1].shape != r.shape:
                 self._hist.clear()
@@ -184,32 +216,48 @@ class HazardNode(Node):
             r = np.where(valid_n * 2 > len(self._hist), med, np.nan)
 
         if self.geo is None or self.geo.n != n:
-            self.geo = TofGeometry(n, self.height, self.tilt_deg, self.model, self.fov,
-                                   self.x_off, self.y_off)
+            self.geo = TofGeometry(n, self.p['mount_height_m'], self.p['tilt_down_deg'],
+                                   self.p['range_model'], self.p['fov_deg'], self.p['mount_x_m'],
+                                   self.p['mount_y_m'], self.p['roll_deg'])
             self.get_logger().info('Zone coverage:\n' + self.geo.describe())
         g = self.geo
 
-        pts = g.points(r)
-        valid = np.isfinite(r)
-        z, fwd = pts[..., 2], pts[..., 0]
-        floor_expected = g.floor_range < self.cliff_max_floor
+        speed = self._speed_now()
+        stop = stop_gap(self.p, speed)
+        max_gap = self.obst_flag.max_gap(stop)
+        raw_cls, raw_pts, raw_gap = classify(raw_r, g, self.p, max_gap)
+        cls, pts, _ = classify(r, g, self.p, max_gap)
+        raw_obst = raw_cls == OBSTACLE
+        cliff = cls == CLIFF
 
-        cls = np.full((n, n), UNKNOWN, dtype=np.int8)
-        cls[valid] = CLEAR
-        obst = valid & (z > self.obst_min_h) & (z < self.obst_max_h) & (fwd < self.obst_max_d)
-        cliff = valid & (z < -self.cliff_drop) & floor_expected
-        if self.invalid_is_cliff:
-            cliff |= ~valid & floor_expected
-        cls[cliff] = CLIFF
-        cls[obst] = OBSTACLE
-
-        obstacle = self.obst_db.update(int(obst.sum()) >= self.obst_min_zones)
+        was_obstacle, was_cliff = self.obst_flag.state, self.cliff_db.state
+        obstacle = self.obst_flag.update(int(raw_obst.sum()), int((cls == OBSTACLE).sum()), stop)
         cliff_on = self.cliff_db.update(int(cliff.sum()) >= self.min_zones)
-        nearest = float(fwd[obst].min()) if obst.any() else float('inf')
 
+        # flags first: the bridge stops the motors on these
         self.pub_obst.publish(Bool(data=bool(obstacle)))
         self.pub_cliff.publish(Bool(data=bool(cliff_on)))
+        # the raw frame is the newest view of an obstacle, the median the steadier one of the rest
+        cls[raw_obst] = OBSTACLE
+        pts = np.where(raw_obst[..., None], raw_pts, pts)
+        obst, cliff = cls == OBSTACLE, cls == CLIFF
+        valid = np.isfinite(pts[..., 0])
+        nearest = float(pts[..., 0][obst].min()) if obst.any() else float('inf')
         self.pub_near.publish(Float32(data=nearest))
+        self.pub_stop.publish(Float32(data=float(max_gap)))
+
+        # nearest thing of obstacle height at any distance, for the log
+        tall = classify(raw_r, g, self.p, np.inf)[0] == OBSTACLE
+        ahead = float(raw_gap[tall].min()) if tall.sum() >= self.obst_min_zones else None
+        now = time.monotonic()
+        if obstacle and not was_obstacle:
+            self._event('obstacle', ahead, stop, speed, int(raw_obst.sum()))
+            self.rest_check = now + 1.0
+        if cliff_on and not was_cliff:
+            self._event('cliff', ahead, stop, speed, int(cliff.sum()))
+        if self.rest_check and now >= self.rest_check:
+            self.rest_check = None
+            self._event('1 s after the trigger', ahead, stop, speed)
 
         c = Int8MultiArray()
         c.layout.dim = [MultiArrayDimension(label='rows', size=n, stride=n * n),
